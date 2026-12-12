@@ -1,31 +1,143 @@
+import re
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+
+Role = Literal["agriculteur", "expert", "admin"]
+Langue = Literal["fr", "ar"]
+StatutCompte = Literal["en_attente", "valide", "refuse"]
+StatutExpert = Literal["en_attente", "valide", "corrige", "rejete"]
+MotifExpert = Literal["confiance_basse", "avis_negatif"]
+
+# Rôles qu'on peut choisir dans le formulaire d'inscription.
+# "admin" n'est jamais autorisé ici (à créer à la main en base).
+# Retirez "expert" si vous voulez qu'un admin valide les experts.
+ROLES_INSCRIPTION = ("agriculteur", "expert")
 
 
-class RegisterIn(BaseModel):
+def normaliser_telephone(v: str) -> str:
+    """'+216 20-123.456' -> '+21620123456'"""
+    return re.sub(r"[\s\-.()]", "", v)
+
+
+def verifier_mot_de_passe(v: str) -> str:
+    """Règles communes à tous les mots de passe (inscription, changement, oubli)."""
+    if len(v) < 8:
+        raise ValueError("Le mot de passe doit faire au moins 8 caractères")
+    if len(v.encode("utf-8")) > 72:
+        raise ValueError("Mot de passe trop long (72 octets maximum)")
+    if not re.search(r"[A-Za-z]", v) or not re.search(r"\d", v):
+        raise ValueError("Le mot de passe doit contenir au moins une lettre et un chiffre")
+    return v
+
+
+def verifier_telephone(v):
+    """Nettoie le numéro ('+216 20 123 456' -> '+21620123456') et vérifie son format."""
+    if isinstance(v, str):
+        v = normaliser_telephone(v.strip())
+        if not v:
+            return None
+        if not re.fullmatch(r"\+?\d{8,15}", v):
+            raise ValueError("Numéro de téléphone invalide")
+    return v
+
+
+class UserCreate(BaseModel):
     nom: str = Field(min_length=2, max_length=100)
     email: EmailStr | None = None
-    telephone: str | None = Field(default=None, pattern=r"^\+?\d{8,15}$")
-    password: str = Field(min_length=6)
-    langue: Literal["fr", "ar"] = "fr"
+    telephone: str | None = Field(default=None, max_length=25)
+    password: str = Field(min_length=8)
+    role: Role = "agriculteur"
+    langue: Langue = "fr"
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def clean_email(cls, v):
+        if isinstance(v, str):
+            v = v.strip().lower()
+            return v or None          # "" envoyé par un formulaire -> None
+        return v
+
+    @field_validator("telephone", mode="before")
+    @classmethod
+    def clean_phone(cls, v):
+        if isinstance(v, str):
+            v = normaliser_telephone(v.strip())
+            if not v:
+                return None
+            if not re.fullmatch(r"\+?\d{8,15}", v):
+                raise ValueError("Numéro de téléphone invalide")
+        return v
+
+    @field_validator("nom")
+    @classmethod
+    def clean_nom(cls, v: str):
+        return v.strip()
+
+    @field_validator("password")
+    @classmethod
+    def password_rules(cls, v: str):
+        return verifier_mot_de_passe(v)
 
     @model_validator(mode="after")
-    def email_ou_telephone(self):
+    def check_contact_and_role(self):
         if not self.email and not self.telephone:
-            raise ValueError("Email ou téléphone obligatoire")
+            raise ValueError("Renseignez au moins un email ou un téléphone")
+        if self.role not in ROLES_INSCRIPTION:
+            raise ValueError("Ce rôle n'est pas disponible à l'inscription")
         return self
 
 
-class LoginIn(BaseModel):
-    identifiant: str = Field(description="Email ou numéro de téléphone")
+class ProfilUpdate(BaseModel):
+    """PATCH /auth/me : seuls les champs envoyés sont modifiés."""
+
+    nom: str | None = Field(default=None, min_length=2, max_length=100)
+    telephone: str | None = Field(default=None, max_length=25)
+    langue: Langue | None = None
+
+    @field_validator("nom")
+    @classmethod
+    def clean_nom(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("telephone", mode="before")
+    @classmethod
+    def clean_phone(cls, v):
+        return verifier_telephone(v)
+
+
+class ChangementMotDePasse(BaseModel):
+    ancien_mot_de_passe: str
+    nouveau_mot_de_passe: str
+
+    @field_validator("nouveau_mot_de_passe")
+    @classmethod
+    def regles(cls, v: str):
+        return verifier_mot_de_passe(v)
+
+
+class MotDePasseOublie(BaseModel):
+    email: EmailStr
+
+
+class ReinitialisationMotDePasse(BaseModel):
+    token: str
+    nouveau_mot_de_passe: str
+
+    @field_validator("nouveau_mot_de_passe")
+    @classmethod
+    def regles(cls, v: str):
+        return verifier_mot_de_passe(v)
+
+
+class MessageInfo(BaseModel):
+    message: str
+
+
+class LoginJSON(BaseModel):
+    identifiant: str      # email OU téléphone
     password: str
-
-
-class TokenOut(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
 
 
 class UserOut(BaseModel):
@@ -35,87 +147,89 @@ class UserOut(BaseModel):
     nom: str
     email: str | None
     telephone: str | None
-    role: str
-    langue: str
+    role: Role
+    langue: Langue
     actif: bool
+    statut: StatutCompte
+    valide_le: datetime | None = None
     created_at: datetime
 
 
-class UserUpdate(BaseModel):
-    nom: str | None = Field(default=None, min_length=2, max_length=100)
-    langue: Literal["fr", "ar"] | None = None
+class InscriptionOut(UserOut):
+    """Réponse de /auth/register : le compte est créé mais doit être validé."""
+
+    message: str = "Compte créé. Il doit être validé par un administrateur avant de pouvoir se connecter."
 
 
-# ---------- Parcelles (F5) ----------
-Culture = Literal["olivier", "tomate", "ble", "agrumes", "palmier_dattier", "autre"]
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
 
 
-class ParcelleIn(BaseModel):
-    nom: str = Field(min_length=1, max_length=100)
-    culture: Culture
-    surface_ha: float | None = Field(default=None, gt=0)
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    date_plantation: date | None = None
-
-
-class ParcelleUpdate(BaseModel):
-    nom: str | None = Field(default=None, min_length=1, max_length=100)
-    culture: Culture | None = None
-    surface_ha: float | None = Field(default=None, gt=0)
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    date_plantation: date | None = None
-
-
-class ParcelleOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    user_id: int
-    nom: str
-    culture: str
-    surface_ha: float | None
-    latitude: float | None
-    longitude: float | None
-    date_plantation: date | None
-    created_at: datetime
-
-
-# ---------- Conversations / messages / photos (F1, F5) ----------
-class ConversationIn(BaseModel):
-    parcelle_id: int | None = Field(default=None, description="Parcelle concernée (recommandé)")
-    titre: str | None = Field(default=None, max_length=200)
-
-
+# =====================================================================
+#  Conversations / messages / photos  (utilisés par routers/conversations.py)
+# =====================================================================
 class PhotoOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
     url: str
-    qualite_ok: bool | None
+    qualite_ok: bool | None = None
+
+
+class SourceOut(BaseModel):
+    """F2 : extrait de document utilisé pour la réponse."""
+    source: str | None = None
+    page: int | None = None
+    extrait: str | None = None
+
+
+class OutilOut(BaseModel):
+    """F3 : un outil lancé par l'agent (dans l'ordre)."""
+    outil: Literal["historique", "meteo", "maladie", "rag", "vlm"]
+    succes: bool
+    resultat: str | None = None
+    duree_ms: int | None = None
+
+
+class VerificationOut(BaseModel):
+    """Ce que l'agriculteur voit de la vérification par l'expert."""
+    statut: StatutExpert
+    motif: MotifExpert | None = None
+    correction: str | None = None
+    expert_nom: str | None = None
+    traite_le: datetime | None = None
 
 
 class MessageOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
     conversation_id: int
-    role: str
+    role: Literal["user", "assistant"]
     contenu: str
-    langue: str | None
-    diagnostic: str | None
-    confiance: float | None
+    langue: Langue | None = None
+    diagnostic: str | None = None
+    confiance: float | None = None
     created_at: datetime
     photos: list[PhotoOut] = []
+    avis_utile: bool | None = None                 # F7 : avis de l'agriculteur (réponses seulement)
+    verification: VerificationOut | None = None    # F7 : vérification par un expert
+    sources: list[SourceOut] = []                  # F2 : documents consultés (RAG)
+    outils: list[OutilOut] = []                    # F3 : ce que l'agent a fait avant de répondre
+
+
+class ProblemePhoto(BaseModel):
+    fichier: str
+    probleme: str | None = None
+
+
+class ConversationIn(BaseModel):
+    parcelle_id: int | None = None
+    titre: str | None = Field(default=None, max_length=200)
 
 
 class ConversationOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
-    parcelle_id: int | None
-    titre: str | None
+    parcelle_id: int | None = None
+    titre: str | None = None
     created_at: datetime
     nb_messages: int = 0
 
@@ -124,13 +238,209 @@ class ConversationDetail(ConversationOut):
     messages: list[MessageOut] = []
 
 
-class ProblemePhoto(BaseModel):
-    fichier: str
-    probleme: str
-
-
 class QuestionOut(BaseModel):
-    message: MessageOut
-    photos_a_reprendre: list[ProblemePhoto] = Field(
-        default=[], description="Photos floues ou trop sombres : demander à l'agriculteur de les reprendre"
-    )
+    message: MessageOut                          # la question enregistrée
+    photos_a_reprendre: list[ProblemePhoto] = []
+    reponse: MessageOut | None = None            # réponse de l'assistant (VLM)
+    assistant_erreur: str | None = None          # si l'assistant n'a pas pu répondre
+
+
+# =====================================================================
+#  F7 : avis de l'agriculteur et vérification par un expert
+# =====================================================================
+class AvisIn(BaseModel):
+    utile: bool = Field(description="true = la réponse m'a aidé, false = elle ne m'a pas aidé")
+    commentaire: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("commentaire", mode="before")
+    @classmethod
+    def nettoyer(cls, v):
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
+
+
+class AvisOut(BaseModel):
+    message_id: int
+    utile: bool
+    commentaire: str | None = None
+    created_at: datetime
+    envoye_a_expert: bool        # la réponse est dans la file de l'expert
+
+
+class AvisDetail(BaseModel):
+    utile: bool
+    commentaire: str | None = None
+    created_at: datetime
+
+
+class DecisionExpert(BaseModel):
+    decision: Literal["valide", "corrige", "rejete"]
+    correction: str | None = Field(default=None, max_length=3000,
+                                   description="Obligatoire si la décision est « corrige »")
+
+    @model_validator(mode="after")
+    def correction_obligatoire(self):
+        if self.correction is not None:
+            self.correction = self.correction.strip() or None
+        if self.decision == "corrige" and not self.correction:
+            raise ValueError("La correction est obligatoire quand la décision est « corrige »")
+        return self
+
+
+class DossierExpert(BaseModel):
+    """Une réponse de l'assistant à vérifier, avec la question et l'avis de l'agriculteur."""
+    id: int
+    statut: StatutExpert
+    motif: MotifExpert | None = None
+    created_at: datetime
+    culture: str | None = None             # culture de la parcelle liée
+    question: MessageOut | None = None     # question de l'agriculteur (avec ses photos)
+    reponse: MessageOut                    # réponse de l'assistant
+    avis: list[AvisDetail] = []
+    correction: str | None = None
+    expert_nom: str | None = None
+    traite_le: datetime | None = None
+
+
+class JourMeteo(BaseModel):
+    date: str
+    t_min: float | None = None
+    t_max: float | None = None
+    pluie_mm: float | None = None
+    proba_pluie: int | None = None
+    humidite: int | None = None
+
+
+class RisqueOut(BaseModel):
+    maladie: str
+    niveau: Literal["élevé", "moyen"]
+    raison: str
+
+
+class MeteoParcelleOut(BaseModel):
+    """F3 : météo de la parcelle et risques de maladies (règles indicatives)."""
+    parcelle_id: int
+    culture: str
+    resume: str
+    temperature: float | None = None
+    humidite: int | None = None
+    vent: float | None = None
+    jours: list[JourMeteo] = []
+    conseils: list[str] = []
+    risques: list[RisqueOut] = []
+
+
+class EtatAssistant(BaseModel):
+    ollama: bool              # Ollama répond-il ?
+    modele: str               # modèle configuré (VLM_MODELE)
+    modele_installe: bool
+    modeles: list[str] = []
+    rag: bool = False         # F2 : recherche dans les documents disponible ?
+    rag_extraits: int = 0     # nombre d'extraits indexés dans ChromaDB
+    rag_erreur: str | None = None
+
+
+# =====================================================================
+#  Parcelles  (utilisés par routers/parcelles.py)
+# =====================================================================
+Culture = Literal["olivier", "tomate", "ble", "agrumes", "palmier_dattier", "autre"]
+
+
+class ParcelleIn(BaseModel):
+    nom: str = Field(min_length=1, max_length=100)
+    culture: Culture
+    surface_ha: float | None = Field(default=None, gt=0, le=99999999)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    date_plantation: date | None = None
+
+    @field_validator("nom")
+    @classmethod
+    def clean_nom(cls, v: str):
+        v = v.strip()
+        if not v:
+            raise ValueError("Le nom est obligatoire")
+        return v
+
+
+class ParcelleUpdate(BaseModel):
+    """PATCH : tous les champs sont facultatifs, seuls ceux envoyés sont modifiés."""
+
+    nom: str | None = Field(default=None, min_length=1, max_length=100)
+    culture: Culture | None = None
+    surface_ha: float | None = Field(default=None, gt=0, le=99999999)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    date_plantation: date | None = None
+
+    @field_validator("nom")
+    @classmethod
+    def clean_nom(cls, v: str | None):
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            raise ValueError("Le nom ne peut pas être vide")
+        return v
+
+
+class ParcelleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int
+    nom: str
+    culture: Culture
+    surface_ha: float | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    date_plantation: date | None = None
+    created_at: datetime
+
+# =====================================================================
+#  Statistiques administrateur  (GET /admin/stats)
+# =====================================================================
+class StatsComptes(BaseModel):
+    total: int
+    par_statut: dict[str, int]
+    par_role: dict[str, int]
+
+
+class StatsParcelles(BaseModel):
+    total: int
+    par_culture: dict[str, int]
+
+
+class StatsQuestions(BaseModel):
+    total: int
+    par_langue: dict[str, int]
+    reponses_assistant: int
+
+
+class StatsPhotos(BaseModel):
+    total: int
+    a_reprendre: int
+    taux_qualite_ok: float | None = None   # en %, None s'il n'y a aucune photo
+
+
+class StatsSatisfaction(BaseModel):
+    nb_avis: int
+    taux_utile: float | None = None        # en %, None s'il n'y a aucun avis
+
+
+class StatsExpert(BaseModel):
+    en_attente: int = 0
+    valide: int = 0
+    corrige: int = 0
+    rejete: int = 0
+
+
+class StatsAdmin(BaseModel):
+    comptes: StatsComptes
+    parcelles: StatsParcelles
+    conversations: int
+    questions: StatsQuestions
+    photos: StatsPhotos
+    satisfaction: StatsSatisfaction
+    expert: StatsExpert = StatsExpert()
