@@ -431,3 +431,179 @@ Documentation Swagger :
 **Projet : Assistant agricole intelligent (VLM + RAG)**
 
 Objectif : développer un assistant intelligent permettant aux agriculteurs d'obtenir des conseils fiables à partir de photos, de questions et de documents agricoles.
+
+## Étape 4 — Validation des comptes par l'administrateur
+Un compte créé par `/auth/register` est **en attente** : la personne ne peut pas se connecter
+tant qu'un administrateur ne l'a pas accepté.
+
+### Ce qui change
+- Nouvelle colonne `statut` dans `users` : `en_attente`, `valide` ou `refuse` (+ `valide_par`, `valide_le`).
+- Login refusé (403) si le compte est en attente ou refusé. Un token déjà donné ne marche plus après un refus.
+- Nouvelle section Swagger **Administration** (rôle `admin` seulement) :
+
+| Méthode | URL | Description |
+|---|---|---|
+| GET | /admin/users?statut=en_attente | Lister les comptes (filtre par statut) |
+| GET | /admin/users/{id} | Voir un compte |
+| PATCH | /admin/users/{id}/valider | Accepter un compte |
+| PATCH | /admin/users/{id}/refuser | Refuser un compte |
+
+### Validation par email (boutons Accepter / Refuser)
+1. À chaque inscription, chaque admin reçoit un email avec la fiche du compte et deux boutons.
+2. Le bouton ouvre une page de confirmation (`/comptes/decision`) : rien ne change avant le clic sur « Confirmer ».
+3. Après la décision, la personne reçoit un email « compte validé » ou « inscription refusée ».
+
+Le lien est signé (JWT) et valable 72 h ; un lien déjà utilisé ou falsifié ne change rien.
+
+**Emails** : si `SMTP_HOST` est vide dans `.env`, les emails ne partent pas : ils sont gardés dans
+`backend/emails_dev/` et visibles sur http://127.0.0.1:8000/dev/emails. Pour un vrai envoi, remplir
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` (voir `.env.example`).
+
+### Mise à jour d'une base existante + compte admin
+```powershell
+cd backend
+.\.venv\Scripts\python creer_admin.py ton.email@exemple.com MotDePasse1
+```
+Le script ajoute les nouvelles colonnes (les anciens comptes restent « valide ») et crée l'admin.
+
+### Autres corrections
+- `database/schema.sql` : colonne `statut` ajoutée.
+- Tests automatiques : `python test_auth.py` (31 tests) et `python test_api.py`.
+
+## Étape 5 — Profil, mot de passe et statistiques admin
+
+| Méthode | URL | Description |
+|---|---|---|
+| PATCH | /auth/me | Modifier son nom, son téléphone ou sa langue |
+| POST | /auth/me/mot-de-passe | Changer son mot de passe (ancien + nouveau) |
+| POST | /auth/mot-de-passe-oublie | Envoie un lien par email (valable 1 h, usage unique) |
+| POST | /auth/reinitialiser-mot-de-passe | Nouveau mot de passe avec le token du lien (appli mobile) |
+| GET/POST | /comptes/mot-de-passe | Page web ouverte depuis l'email |
+| GET | /admin/stats | Statistiques : comptes, parcelles, questions, photos, satisfaction (admin) |
+
+- La réponse de « mot de passe oublié » est toujours la même : on ne révèle pas si un email est inscrit.
+- Routes RAG protégées : `/rag/index`, `/rag/index-all`, `/rag/stats` réservées à l'admin et à l'expert ;
+  `/rag/search` demande d'être connecté.
+- Tests : `python test_etape5.py` (21 tests).
+
+## Étape 6 — Réponse de l'assistant (VLM via Ollama)
+`POST /conversations/{id}/messages` renvoie maintenant la réponse de l'assistant (champ `reponse`),
+enregistrée dans l'historique avec `diagnostic`, `confiance` et `temps_reponse_ms`.
+
+1. Installer Ollama : https://ollama.com/download
+2. Télécharger le modèle : `ollama pull qwen3-vl:2b-instruct` (≈ 2 Go)
+   (si le disque C: est plein : `setx OLLAMA_MODELS "D:\ollama\models"` puis redémarrer Ollama)
+3. Vérifier : `GET /assistant/etat` → `"ollama": true, "modele_installe": true`
+
+- Le modèle reçoit la question, les photos (réduites à 1024 px) et la parcelle (culture, surface, date de plantation).
+- Il répond en JSON : observations, diagnostic, confiance (0 à 1), causes, actions, quand contacter un expert,
+  questions complémentaires. Le backend en fait un texte clair, en français ou en arabe.
+- Confiance < `SEUIL_CONFIANCE` (0,5) : la réponse le signale (sera envoyée à l'expert à l'étape F7).
+- Si Ollama est arrêté ou le modèle absent : la question est enregistrée et `assistant_erreur` explique quoi faire.
+- Réglages dans `.env` : `OLLAMA_URL`, `VLM_MODELE`, `VLM_TIMEOUT_S`.
+- Tester sans modèle : `python faux_ollama.py` (imite Ollama), puis `python test_etape6.py`.
+
+## Étape 7 — Avis de l'agriculteur et vérification par un expert (F7)
+
+**Idée :** une réponse de l'assistant part dans la **file de l'expert** quand
+- sa confiance est sous `SEUIL_CONFIANCE` (0,5) → motif `confiance_basse` ;
+- ou l'agriculteur dit qu'elle ne l'a **pas aidé** → motif `avis_negatif`.
+
+L'expert la **valide**, la **corrige** (avec la bonne réponse) ou la **rejette**.
+L'agriculteur voit le résultat dans sa conversation (`verification` dans chaque réponse).
+
+| Route | Qui | Rôle |
+|---|---|---|
+| `POST /conversations/{id}/messages/{message_id}/avis` | agriculteur | `{"utile": false, "commentaire": "..."}` (un avis par réponse, modifiable) |
+| `GET /expert/dossiers?statut=en_attente` | expert, admin | file de l'expert (`tous` = tous les dossiers) |
+| `GET /expert/dossiers/{id}` | expert, admin | question + photos, réponse, avis, culture |
+| `PATCH /expert/dossiers/{id}` | expert, admin | `{"decision": "corrige", "correction": "..."}` (`valide`, `corrige`, `rejete`) |
+
+`GET /admin/stats` donne aussi le nombre de dossiers par statut (`expert`).
+
+**Mise à jour de la base :** relancer `python creer_admin.py` (crée `feedbacks` et
+`expert_validations`, ajoute les colonnes `motif` et `traite_le`).
+
+**Tests :** `python test_etape7.py http://127.0.0.1:8001` (22 tests, Ollama doit tourner).
+
+## Étape 8 — Le RAG dans la réponse de l'assistant (F2)
+
+Avant de répondre, le backend cherche dans les **documents agricoles** (RAG de Nour :
+ChromaDB + `paraphrase-multilingual-MiniLM-L12-v2`) les 3 extraits les plus proches de
+la question (et de la culture de la parcelle). Ils sont donnés au VLM, et la réponse
+se termine par la liste numérotée **« Documents consultés »** ([1], [2]…).
+
+- Les extraits trop éloignés de la question (`RAG_DISTANCE_MAX`, 0,65) sont ignorés.
+- Chaque réponse garde ses sources (`sources` dans les messages, table `message_sources`).
+- `GET /assistant/etat` indique si le RAG marche (`rag`, `rag_extraits`, `rag_erreur`).
+- Si le RAG n'est pas installé, l'assistant répond quand même, sans documents.
+
+**Installation** (≈ 300 Mo de bibliothèques + 0,5 Go pour le modèle d'embeddings) :
+
+```powershell
+pip install --no-cache-dir -r requirements.txt
+python creer_admin.py
+```
+
+Mettre `HF_HOME=D:\hf_cache` dans `.env` si le disque C: est plein (modèle téléchargé au 1er démarrage).
+
+**Tests :** `python test_etape8.py http://127.0.0.1:8001`
+
+## Étape 9 — L'agent : historique, météo, maladies, documents (F3)
+
+Avant d'appeler le VLM, un **agent** lance des outils, dans cet ordre :
+
+| Outil | Ce qu'il fait | Quand |
+|---|---|---|
+| `historique` | 3 derniers diagnostics de la même parcelle | parcelle choisie |
+| `meteo` | météo actuelle + 3 jours ([Open-Meteo](https://open-meteo.com), gratuit, sans clé) | la parcelle a une latitude et une longitude |
+| `maladie` | risque de maladies selon la culture et la météo (**règles indicatives**, pas un modèle entraîné) | météo disponible |
+| `rag` | extraits des documents agricoles (étape 8) | toujours |
+| `vlm` | réponse finale avec tout ce qui précède | toujours |
+
+- La réponse contient une partie **« Météo et risques »** (pluie prévue → ne pas pulvériser, vent fort…).
+- Chaque réponse garde ce que l'agent a fait : `outils` dans les messages, table `agent_traces`.
+- Un outil en panne (pas d'internet…) n'empêche pas la réponse.
+- `GET /parcelles/{id}/meteo` : météo et risques d'une parcelle, sans poser de question.
+
+**Tests :** `python creer_admin.py`, redémarrer le serveur, puis `python test_etape9.py http://127.0.0.1:8001`.
+
+## Étape 10 — La voix et le tunisien en lettres latines (F4)
+
+| Route | Rôle |
+|---|---|
+| `POST /conversations/{id}/messages/vocal` | question **parlée** (mp3, wav, m4a, ogg, webm… 10 Mo max) + 0 à 3 photos |
+| `GET /conversations/{id}/messages/{message_id}/audio` | réponse de l'assistant **lue à voix haute** (mp3) |
+
+- **Entrée vocale :** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) en local (modèle `WHISPER_MODELE`,
+  `small` ≈ 0,5 Go, téléchargé au 1er usage dans `HF_HOME`). Il reconnaît le français et l'arabe / le tunisien.
+  La réponse contient `transcription` (texte compris) et `langue_audio`.
+- **Lecture vocale :** [edge-tts](https://github.com/rany2/edge-tts) avec une voix française (`fr-FR-DeniseNeural`)
+  ou **tunisienne** (`ar-TN-HediNeural`). Il faut internet. Le mp3 est gardé dans `uploads/audio/`.
+- **Tunisien en lettres latines** (« 3lech wra9 zitouna sfaret ? ») : détecté (`tunisien_latin: true`),
+  réponse en arabe ; une translittération approximative en lettres arabes est donnée au modèle.
+- `GET /assistant/etat` indique `voix_entree` et `voix_lecture`.
+
+**Installation :** `pip install --no-cache-dir -r requirements.txt` (ajout de `faster-whisper` et `edge-tts`).
+
+**Tests :** `python test_etape10.py http://127.0.0.1:8001` — le test fabrique une question parlée avec
+edge-tts puis vérifie que Whisper la comprend ; la réponse lue est enregistrée dans `reponse_vocale_test.mp3`.
+
+## Étape 11 — Tableau de bord admin (F8)
+
+**Documents de la base de connaissances** (rôles admin et expert) :
+
+| Route | Rôle |
+|---|---|
+| `GET /documents` | liste (les PDF déjà dans `documents/agriculture` sont ajoutés automatiquement) |
+| `POST /documents` | ajouter un PDF (titre, culture, thème, langue) : il est indexé tout de suite |
+| `POST /documents/{id}/reindexer` | refaire l'indexation (sans doublons) |
+| `DELETE /documents/{id}` | supprimer le PDF et ses extraits dans ChromaDB |
+
+**Statistiques** (`GET /admin/stats`) : en plus des comptes, parcelles, questions, photos, satisfaction
+et file de l'expert, la partie `assistant` donne le **temps de réponse** (moyen, max), les **questions sans
+réponse**, les **5 maladies les plus fréquentes** et les **outils de l'agent** (appels, échecs, durée).
+
+**Comptes :** `PATCH /admin/users/{id}/desactiver` et `/reactiver` (un administrateur ne peut pas être désactivé).
+
+**Tests :** `python creer_admin.py`, redémarrer le serveur, puis `python test_etape11.py http://127.0.0.1:8001`.
