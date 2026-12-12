@@ -7,6 +7,24 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
 
+    # --- Emails (validation des comptes) ---
+    # Si smtp_host est vide, les emails ne partent pas : ils sont enregistrés
+    # dans backend/emails_dev/ et visibles sur /dev/emails (pratique pour tester).
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "Assistant agricole <no-reply@agri.tn>"
+    # Durée de validité des boutons Accepter / Refuser reçus par l'admin
+    decision_lien_heures: int = 72
+
+    # --- Assistant IA (VLM servi par Ollama, cahier des charges F1) ---
+    ollama_url: str = "http://localhost:11434"
+    vlm_modele: str = "qwen3-vl:2b-instruct"   # petit modèle (≈ 2 Go), sans mode « thinking »
+    vlm_timeout_s: int = 300          # un PC sans carte graphique peut être lent
+    vlm_max_mots: int = 700           # nombre maximum de tokens générés par réponse
+    seuil_confiance: float = 0.5      # en dessous : la réponse est signalée comme douteuse
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

@@ -431,3 +431,97 @@ Documentation Swagger :
 **Projet : Assistant agricole intelligent (VLM + RAG)**
 
 Objectif : développer un assistant intelligent permettant aux agriculteurs d'obtenir des conseils fiables à partir de photos, de questions et de documents agricoles.
+
+## Étape 4 — Validation des comptes par l'administrateur
+Un compte créé par `/auth/register` est **en attente** : la personne ne peut pas se connecter
+tant qu'un administrateur ne l'a pas accepté.
+
+### Ce qui change
+- Nouvelle colonne `statut` dans `users` : `en_attente`, `valide` ou `refuse` (+ `valide_par`, `valide_le`).
+- Login refusé (403) si le compte est en attente ou refusé. Un token déjà donné ne marche plus après un refus.
+- Nouvelle section Swagger **Administration** (rôle `admin` seulement) :
+
+| Méthode | URL | Description |
+|---|---|---|
+| GET | /admin/users?statut=en_attente | Lister les comptes (filtre par statut) |
+| GET | /admin/users/{id} | Voir un compte |
+| PATCH | /admin/users/{id}/valider | Accepter un compte |
+| PATCH | /admin/users/{id}/refuser | Refuser un compte |
+
+### Validation par email (boutons Accepter / Refuser)
+1. À chaque inscription, chaque admin reçoit un email avec la fiche du compte et deux boutons.
+2. Le bouton ouvre une page de confirmation (`/comptes/decision`) : rien ne change avant le clic sur « Confirmer ».
+3. Après la décision, la personne reçoit un email « compte validé » ou « inscription refusée ».
+
+Le lien est signé (JWT) et valable 72 h ; un lien déjà utilisé ou falsifié ne change rien.
+
+**Emails** : si `SMTP_HOST` est vide dans `.env`, les emails ne partent pas : ils sont gardés dans
+`backend/emails_dev/` et visibles sur http://127.0.0.1:8000/dev/emails. Pour un vrai envoi, remplir
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` (voir `.env.example`).
+
+### Mise à jour d'une base existante + compte admin
+```powershell
+cd backend
+.\.venv\Scripts\python creer_admin.py ton.email@exemple.com MotDePasse1
+```
+Le script ajoute les nouvelles colonnes (les anciens comptes restent « valide ») et crée l'admin.
+
+### Autres corrections
+- `database/schema.sql` : colonne `statut` ajoutée.
+- Tests automatiques : `python test_auth.py` (31 tests) et `python test_api.py`.
+
+## Étape 5 — Profil, mot de passe et statistiques admin
+
+| Méthode | URL | Description |
+|---|---|---|
+| PATCH | /auth/me | Modifier son nom, son téléphone ou sa langue |
+| POST | /auth/me/mot-de-passe | Changer son mot de passe (ancien + nouveau) |
+| POST | /auth/mot-de-passe-oublie | Envoie un lien par email (valable 1 h, usage unique) |
+| POST | /auth/reinitialiser-mot-de-passe | Nouveau mot de passe avec le token du lien (appli mobile) |
+| GET/POST | /comptes/mot-de-passe | Page web ouverte depuis l'email |
+| GET | /admin/stats | Statistiques : comptes, parcelles, questions, photos, satisfaction (admin) |
+
+- La réponse de « mot de passe oublié » est toujours la même : on ne révèle pas si un email est inscrit.
+- Routes RAG protégées : `/rag/index`, `/rag/index-all`, `/rag/stats` réservées à l'admin et à l'expert ;
+  `/rag/search` demande d'être connecté.
+- Tests : `python test_etape5.py` (21 tests).
+
+## Étape 6 — Réponse de l'assistant (VLM via Ollama)
+`POST /conversations/{id}/messages` renvoie maintenant la réponse de l'assistant (champ `reponse`),
+enregistrée dans l'historique avec `diagnostic`, `confiance` et `temps_reponse_ms`.
+
+1. Installer Ollama : https://ollama.com/download
+2. Télécharger le modèle : `ollama pull qwen3-vl:2b-instruct` (≈ 2 Go)
+   (si le disque C: est plein : `setx OLLAMA_MODELS "D:\ollama\models"` puis redémarrer Ollama)
+3. Vérifier : `GET /assistant/etat` → `"ollama": true, "modele_installe": true`
+
+- Le modèle reçoit la question, les photos (réduites à 1024 px) et la parcelle (culture, surface, date de plantation).
+- Il répond en JSON : observations, diagnostic, confiance (0 à 1), causes, actions, quand contacter un expert,
+  questions complémentaires. Le backend en fait un texte clair, en français ou en arabe.
+- Confiance < `SEUIL_CONFIANCE` (0,5) : la réponse le signale (sera envoyée à l'expert à l'étape F7).
+- Si Ollama est arrêté ou le modèle absent : la question est enregistrée et `assistant_erreur` explique quoi faire.
+- Réglages dans `.env` : `OLLAMA_URL`, `VLM_MODELE`, `VLM_TIMEOUT_S`.
+- Tester sans modèle : `python faux_ollama.py` (imite Ollama), puis `python test_etape6.py`.
+
+## Étape 7 — Avis de l'agriculteur et vérification par un expert (F7)
+
+**Idée :** une réponse de l'assistant part dans la **file de l'expert** quand
+- sa confiance est sous `SEUIL_CONFIANCE` (0,5) → motif `confiance_basse` ;
+- ou l'agriculteur dit qu'elle ne l'a **pas aidé** → motif `avis_negatif`.
+
+L'expert la **valide**, la **corrige** (avec la bonne réponse) ou la **rejette**.
+L'agriculteur voit le résultat dans sa conversation (`verification` dans chaque réponse).
+
+| Route | Qui | Rôle |
+|---|---|---|
+| `POST /conversations/{id}/messages/{message_id}/avis` | agriculteur | `{"utile": false, "commentaire": "..."}` (un avis par réponse, modifiable) |
+| `GET /expert/dossiers?statut=en_attente` | expert, admin | file de l'expert (`tous` = tous les dossiers) |
+| `GET /expert/dossiers/{id}` | expert, admin | question + photos, réponse, avis, culture |
+| `PATCH /expert/dossiers/{id}` | expert, admin | `{"decision": "corrige", "correction": "..."}` (`valide`, `corrige`, `rejete`) |
+
+`GET /admin/stats` donne aussi le nombre de dossiers par statut (`expert`).
+
+**Mise à jour de la base :** relancer `python creer_admin.py` (crée `feedbacks` et
+`expert_validations`, ajoute les colonnes `motif` et `traite_le`).
+
+**Tests :** `python test_etape7.py http://127.0.0.1:8001` (22 tests, Ollama doit tourner).
