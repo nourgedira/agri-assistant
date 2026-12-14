@@ -18,7 +18,13 @@ BASE_DIR = Path(__file__).resolve().parents[3]
 
 VECTOR_DB_PATH = BASE_DIR / "vector_db"
 
+# Une collection par modèle d'embeddings : changer RAG_EMBEDDINGS ne mélange jamais deux sortes de vecteurs.
+from app.config import settings  # noqa: E402
+
+_MODELE_PAR_DEFAUT = "paraphrase-multilingual-MiniLM-L12-v2"
 COLLECTION_NAME = "agriculture_documents"
+if settings.rag_embeddings != _MODELE_PAR_DEFAUT:
+    COLLECTION_NAME += "__" + "".join(c if c.isalnum() else "_" for c in settings.rag_embeddings.split("/")[-1])[:40]
 
 
 # =====================================================
@@ -120,11 +126,16 @@ def add_documents(chunks):
 
         ids.append(generate_document_id(chunk))
 
-        metadatas.append({
+        metadata = {
             "source": str(chunk["source"]),
             "page": int(chunk["page"]),
             "chunk_index": int(chunk["chunk_index"])
-        })
+        }
+        # Étape 13 : métadonnées en plus pour les filtres (culture, région, saison, langue...)
+        for cle in ("culture", "region", "saison", "langue", "theme", "titre", "type"):
+            if chunk.get(cle) not in (None, ""):
+                metadata[cle] = str(chunk[cle])
+        metadatas.append(metadata)
 
     # Enregistrement dans ChromaDB
     collection.upsert(

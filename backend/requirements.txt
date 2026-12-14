@@ -2,6 +2,7 @@ fastapi
 uvicorn[standard]
 sqlalchemy
 pymysql
+cryptography
 pydantic[email]
 pydantic-settings
 python-multipart
@@ -10,3 +11,10 @@ pyjwt
 pillow
 sentence-transformers
 chromadb
+pymupdf
+faster-whisper
+edge-tts
+python-docx
+rank-bm25
+langgraph
+psycopg[binary]
